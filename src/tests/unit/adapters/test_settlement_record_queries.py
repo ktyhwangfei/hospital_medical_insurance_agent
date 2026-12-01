@@ -181,6 +181,7 @@ def test_query_fee_detail_projects_safe_fields() -> None:
     assert item["nation_code"] == "86978998000012"
     assert item["insurance_inner_amount"] == 85.0
     assert item["service_type"] == "普通住院"
+    assert item["line_no"] == "1"
 
 
 def test_resolve_settlements_by_person_multiple_candidates_never_auto_selects() -> None:

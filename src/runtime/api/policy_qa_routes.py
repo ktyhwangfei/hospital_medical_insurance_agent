@@ -46,6 +46,13 @@ from src.runtime.policy_qa.public_contract import (
     VerificationSummary,
 )
 from src.runtime.policy_qa.runtime_bridge import get_runtime_bridge
+from src.runtime.policy_qa.refund_trial import (
+    RefundTrialCatalog,
+    RefundTrialError,
+    RefundTrialRequest,
+    RefundTrialResult,
+    get_refund_trial_service,
+)
 from src.runtime.policy_qa.settlement_data_provider import (
     SettlementDataUnavailableError,
     PatientSummary,
@@ -2126,6 +2133,44 @@ async def policy_qa_test(request: PolicyQARequest) -> dict:
             "session_id": request.session_id,
         },
     }
+
+
+# ── 部分退费只读试算（Issue #92 / #31）────────────────────────────
+
+
+def _raise_refund_trial(error: RefundTrialError) -> None:
+    raise HTTPException(
+        status_code=error.status_code,
+        detail=error_detail(
+            error.error_code,
+            error.message,
+            {"operation": "refund_trial"},
+        ),
+    )
+
+
+@router.get("/refund-trial/items", response_model=RefundTrialCatalog)
+def list_refund_trial_items(
+    settlement_id: str,
+    service: Annotated[Any, Depends(get_refund_trial_service)],
+) -> RefundTrialCatalog:
+    """按结算单号返回可勾选的真实费用明细。不发起退费。"""
+    try:
+        return service.list_items(settlement_id)
+    except RefundTrialError as error:
+        _raise_refund_trial(error)
+
+
+@router.post("/refund-trial", response_model=RefundTrialResult)
+async def run_refund_trial(
+    request: RefundTrialRequest,
+    service: Annotated[Any, Depends(get_refund_trial_service)],
+) -> RefundTrialResult:
+    """对已勾选的真实费用明细做只读试算。不调用退费、冲正或正式结算。"""
+    try:
+        return await service.run(request)
+    except RefundTrialError as error:
+        _raise_refund_trial(error)
 
 
 # ── 调试端点：结构化政策规则检索 ──────────────────────────────────

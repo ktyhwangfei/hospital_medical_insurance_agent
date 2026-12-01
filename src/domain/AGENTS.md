@@ -340,6 +340,19 @@ HIS 系统 → HisPort → Patient (查询/读取)
 医生开医嘱 → HIS 系统 → HisPort → Order (聚合 FeeItems) → 出院前质控 / 结算异常分析
 ```
 
+#### 部分退费试算
+
+只读评估，不是另一套医保规则引擎。读模型在 `src/runtime/policy_qa/refund_trial.py`。正式预结算只走 `BillingPort.preview_partial_refund`。
+
+| 中文术语 | 英文命名 | DDD 战术分类 | 类型 | 说明 |
+|---------|---------|-------------|------|------|
+| 部分退费试算 | `RefundTrialResult` | Value Object | Pydantic | 勾选真实费用明细后的只读试算结果 |
+| 可勾选费用明细 | `SelectableFeeItem` | Value Object | Pydantic | 只来自该结算单的费用明细，调用方不能另填项目 |
+| 预计退给患者的金额 | `estimated_patient_refund` | Value Object | `str \| None` | 只取院端预结算确认的个人总负担减少额；无法核验时为空 |
+| 所选项目原始金额 | `selected_original_amount` | Value Object | `str \| None` | 所选明细的账单金额，不是患者实退金额 |
+
+没有可核验的院端预结算或逐项支付分摊时，试算状态为 `unavailable`，不生成确定性退款结论。本试算不发起退费、冲正或正式结算。
+
 ---
 
 ### 5. 审核风险上下文（Audit & Risk）

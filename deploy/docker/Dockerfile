@@ -13,9 +13,10 @@ COPY requirements.txt .
 # 安装Python依赖
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 复制应用代码
+# 复制应用代码。退费试算复用尚未物化的预退费分析流程，镜像里必须带上该目录。
 COPY src/ ./src/
 COPY skills/ ./skills/
+COPY skill_drafts/ ./skill_drafts/
 
 # 暴露端口
 EXPOSE 8000

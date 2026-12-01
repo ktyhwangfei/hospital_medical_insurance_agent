@@ -301,6 +301,8 @@ def _fee_row(m: RecordQueryMapping, r: dict, service_type: str) -> dict:
         "individual_first_self_pay": _num(r.get(_k(m, "fee_indiv_first"))),
         "fee_date": str(r.get(_k(m, "fee_date")) or ""),
         "service_type": service_type,
+        # 明细序号用于退费勾选时定位真实行，不参与金额计算。
+        "line_no": "" if (seq := r.get(_k(m, "fee_seq"))) is None else str(seq),
     }
 
 

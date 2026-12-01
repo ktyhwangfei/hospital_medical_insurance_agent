@@ -31,6 +31,7 @@ class PreRefundFlowOutcome:
     state: Literal["completed", "unavailable", "waiting_human_confirmation"]
     skill_result: PreRefundSkillResult | None = None
     confirmation: AgentResponse | None = None
+    preview: PartialRefundPreview | None = None
     attempt_count: int = 0
     recovery_count: int = 0
     halt_reason: str = ""
@@ -121,6 +122,7 @@ async def run_pre_refund_flow(
             return PreRefundFlowOutcome(
                 state="unavailable",
                 skill_result=skill_result,
+                preview=preview,
                 attempt_count=attempt_count,
                 recovery_count=recovery_count,
                 halt_reason="pre_settlement_verification_failed",
@@ -129,6 +131,7 @@ async def run_pre_refund_flow(
         return PreRefundFlowOutcome(
             state="completed",
             skill_result=skill_result,
+            preview=preview,
             attempt_count=attempt_count,
             recovery_count=recovery_count,
             halt_reason="official_pre_settlement_verified",
