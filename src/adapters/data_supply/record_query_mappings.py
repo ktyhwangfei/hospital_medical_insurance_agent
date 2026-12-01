@@ -85,6 +85,13 @@ DEFAULT_COLUMNS: dict[str, str] = {
     "fee_pre_self": "txfy",
     "fee_indiv_first": "grziftw",
     "fee_date": "fsrq",
+    # 住院支付分段（yb_zyfdxx）：已结算的基金支付和个人应付，不是退费规则。
+    "pay_djh": "djh",
+    "pay_total": "bdfyzje",
+    "pay_inner": "bdybnzje",
+    "pay_fund": "bdtczfje",
+    "pay_large_fund": "bddegwyzfje",
+    "pay_personal": "bdgryf",
 }
 
 _TABLES = (
@@ -93,6 +100,7 @@ _TABLES = (
     "outpatient_trade_table",
     "inpatient_fee_table",
     "outpatient_fee_table",
+    "inpatient_payment_table",
     "registration_table",
 )
 
@@ -108,6 +116,7 @@ class RecordQueryMapping(BaseModel):
     outpatient_trade_table: str = "dbo.o_Trade"
     inpatient_fee_table: str = "dbo.yb_zyfymx"
     outpatient_fee_table: str = "dbo.yb_mzfymx"
+    inpatient_payment_table: str = "dbo.yb_zyfdxx"
     registration_table: str = "dbo.yb_brdjxx"
     columns: dict[str, str] = Field(default_factory=dict)
 

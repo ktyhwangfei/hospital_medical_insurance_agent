@@ -195,6 +195,20 @@ def get_fee_detail(settlement_id: str = "", settlement_ids: list[str] | None = N
         conn.close()
 
 
+def get_recorded_payment(settlement_id: str) -> dict | None:
+    """读取住院支付分段里已经结算的基金支付和个人应付。没有记录时返回 None。"""
+    conn, mapping = _connect_with_mapping()
+    try:
+        result = queries.query_recorded_payment(conn, settlement_id, mapping)
+        _require_success(result, "结算支付分段")
+        data = dict(result.data)
+        if not data.get("found"):
+            return None
+        return data
+    finally:
+        conn.close()
+
+
 def get_benefit_stacking(settlement_id: str) -> dict:
     """按结算单查询待遇叠加分摊事实（供 tool_get_benefit_stacking 包装）。"""
     conn, mapping = _connect_with_mapping()

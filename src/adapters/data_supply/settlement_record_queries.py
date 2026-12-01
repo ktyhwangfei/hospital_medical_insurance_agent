@@ -179,6 +179,10 @@ def _num(value: Any) -> float | None:
     return float(value) if value is not None else None
 
 
+def _plain_money(value: float | None) -> str:
+    return "" if value is None else f"{value:.2f}"
+
+
 def query_outpatient_refund_records(
     conn: Any,
     *,
@@ -301,6 +305,8 @@ def _fee_row(m: RecordQueryMapping, r: dict, service_type: str) -> dict:
         "individual_first_self_pay": _num(r.get(_k(m, "fee_indiv_first"))),
         "fee_date": str(r.get(_k(m, "fee_date")) or ""),
         "service_type": service_type,
+        # 明细序号用于退费勾选时定位真实行，不参与金额计算。
+        "line_no": "" if (seq := r.get(_k(m, "fee_seq"))) is None else str(seq),
     }
 
 
@@ -331,6 +337,57 @@ def query_fee_detail(
             ),
         },
         quality=DataQualityStatus.COMPLETE if items else DataQualityStatus.MISSING,
+    )
+
+
+def query_recorded_payment(
+    conn: Any,
+    settlement_id: str,
+    mapping: RecordQueryMapping = DEFAULT_RECORD_QUERY_MAPPING,
+) -> AdapterCallResult:
+    """读取住院支付分段里已经结算的费用总额、基金支付和个人应付。"""
+    sql = (
+        f"SELECT COUNT(*) AS payment_rows, "
+        f"SUM({_c(mapping, 'pay_total')}) AS pay_total, "
+        f"SUM({_c(mapping, 'pay_inner')}) AS pay_inner, "
+        f"SUM({_c(mapping, 'pay_fund')}) AS pay_fund, "
+        f"SUM({_c(mapping, 'pay_large_fund')}) AS pay_large_fund, "
+        f"SUM({_c(mapping, 'pay_personal')}) AS pay_personal "
+        f"FROM {_t(mapping, 'inpatient_payment_table')} "
+        f"WHERE {_c(mapping, 'pay_djh')} = ?"
+    )
+    try:
+        rows = _fetch_all(conn, sql, [settlement_id])
+    except Exception as exc:  # noqa: BLE001
+        return _failed("query_recorded_payment", f"结算支付分段查询失败: {exc}")
+    row = rows[0] if rows else {}
+    if int(row.get("payment_rows") or 0) <= 0 or row.get("pay_total") is None:
+        return _result(
+            "query_recorded_payment",
+            {"found": False, "settlement_id": settlement_id},
+            quality=DataQualityStatus.MISSING,
+            message="未找到住院支付分段",
+        )
+    fund = _num(row.get("pay_fund")) or 0.0
+    large_fund = _num(row.get("pay_large_fund")) or 0.0
+    total = _num(row.get("pay_total"))
+    personal = _num(row.get("pay_personal"))
+    inner = _num(row.get("pay_inner"))
+    fund_amount = fund + large_fund
+    return _result(
+        "query_recorded_payment",
+        {
+            "found": True,
+            "settlement_id": settlement_id,
+            "total_amount": total,
+            "inner_amount": inner,
+            "fund_amount": fund_amount,
+            "personal_amount": personal,
+            "excerpt": (
+                f"费用总额 {_plain_money(total)}，个人应付 {_plain_money(personal)}，"
+                f"医保基金支付 {_plain_money(fund_amount)}"
+            ),
+        },
     )
 
 

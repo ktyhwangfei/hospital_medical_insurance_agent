@@ -11,6 +11,7 @@ import {
 
 import PolicyComposer from '@/components/policy-qa/policy-composer'
 import PolicyMessageList from '@/components/policy-qa/policy-message-list'
+import RefundTrialPanel from '@/components/policy-qa/refund-trial-panel'
 import SettlementResultBlock from '@/components/policy-qa/settlement-result-block'
 import SettlementTimeBrowser from '@/components/policy-qa/settlement-time-browser'
 import { toPolicyQAResult, type PolicyQAResult } from '@/lib/policy-qa-stream'
@@ -128,7 +129,7 @@ export default function SettlementAgentWorkspace({
           <div className="space-y-1">
             <h1 className="text-xl font-semibold tracking-tight text-slate-950">结算解释</h1>
             <p className="text-sm text-slate-500">
-              按时间段浏览结算单，点开单据查看费用构成解释。
+              按时间段浏览结算单，点开单据查看费用构成，或对真实费用明细做只读退费试算。
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5" data-testid="policy-qa-session-actions">
@@ -242,6 +243,8 @@ export default function SettlementAgentWorkspace({
       {!explanationLoading && !explanationError && explanation && selectedId ? (
         <SettlementResultBlock settlementId={selectedId} result={explanation} />
       ) : null}
+
+      <RefundTrialPanel settlementId={selectedId} />
 
       {/* 针对此单的追问对话流 */}
       {stream.messages.length > 0 ? <PolicyMessageList messages={stream.messages} /> : null}
