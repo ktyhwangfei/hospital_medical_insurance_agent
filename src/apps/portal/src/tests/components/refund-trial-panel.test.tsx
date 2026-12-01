@@ -126,4 +126,44 @@ describe('RefundTrialPanel', () => {
     expect(screen.getByTestId('refund-trial-personal-after')).toHaveTextContent('32.00')
     expect(screen.getByTestId('refund-trial-fund-change')).toHaveTextContent('12.00')
   })
+
+  it('shows a recorded split without treating the bill amount as the refund', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/refund-trial/items')) {
+          return new Response(JSON.stringify(CATALOG), { status: 200 })
+        }
+        return new Response(
+          JSON.stringify({
+            ...unavailableResult(),
+            status: 'recorded',
+            answer: '按已结算支付分段试算：预计退给患者 0.00 元。',
+            calculation_basis: '按已入账的支付分段分摊。',
+            estimated_patient_refund: '0.00',
+            selected_original_amount: '12.00',
+            personal_burden_before: '0.00',
+            personal_burden_after: '0.00',
+            personal_burden_change: '0.00',
+            fund_payment_change: '12.00',
+          }),
+          { status: 200 },
+        )
+      }),
+    )
+
+    render(<RefundTrialPanel settlementId="15" />)
+    expect(await screen.findByText('达克罗宁')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: '达克罗宁' }))
+    fireEvent.click(screen.getByTestId('refund-trial-submit'))
+
+    expect(await screen.findByText('按已结算分摊试算')).toBeInTheDocument()
+    expect(screen.getByTestId('refund-trial-patient-refund')).toHaveTextContent('0.00')
+    expect(screen.getByTestId('refund-trial-patient-refund')).not.toHaveTextContent('不可用')
+    expect(screen.getByTestId('refund-trial-original-amount')).toHaveTextContent('12.00')
+    expect(screen.getByTestId('refund-trial-original-amount')).toHaveTextContent('不是实退')
+    expect(screen.getByTestId('refund-trial-personal-before')).toHaveTextContent('0.00')
+    expect(screen.getByTestId('refund-trial-fund-change')).toHaveTextContent('12.00')
+  })
 })

@@ -70,7 +70,55 @@ class RecordingBilling:
         return self._result
 
 
-def _service(payload=None, billing=None, loads=None):
+_UNSET = object()
+
+
+def settlement_15_fee_payload():
+    """结算单 15 的真实费用明细：两行都在医保内，医保外为 0。"""
+    return {
+        "settlement_id": "15",
+        "service_type": "普通住院",
+        "conclusion": "普通住院费用明细 2 条",
+        "items": [
+            {
+                "line_no": "1",
+                "item_code": "XL01BAP030B001010178396",
+                "item_name": "注射用培美曲塞二钠",
+                "fee_category": "0102",
+                "quantity": 332,
+                "unit_price": 12,
+                "total_amount": 3984,
+                "insurance_inner_amount": 3984,
+                "insurance_outer_amount": 0,
+            },
+            {
+                "line_no": "2",
+                "item_code": "ZA12BAF0349010100941",
+                "item_name": "复方丹参滴丸",
+                "fee_category": "0201",
+                "quantity": 32,
+                "unit_price": 110,
+                "total_amount": 3520,
+                "insurance_inner_amount": 3520,
+                "insurance_outer_amount": 0,
+            },
+        ],
+    }
+
+
+def settlement_15_payment():
+    """结算单 15 的住院支付分段：基金付完全部费用，个人应付为 0。"""
+    return {
+        "found": True,
+        "total_amount": 7504,
+        "inner_amount": 7504,
+        "fund_amount": 7504,
+        "personal_amount": 0,
+        "excerpt": "住院支付分段：费用总额 7504.0，个人应付 0.0，医保基金支付 7504.0",
+    }
+
+
+def _service(payload=None, billing=None, loads=None, payment=_UNSET, payment_calls=None):
     def load(settlement_id: str):
         if loads is not None:
             loads.append(settlement_id)
@@ -78,7 +126,21 @@ def _service(payload=None, billing=None, loads=None):
             raise ToolInvocationError("database down")
         return payload if payload is not None else _payload()
 
-    return RefundTrialService(load_fee_detail=load, billing=billing, clock=lambda: FIXED)
+    kwargs = {
+        "load_fee_detail": load,
+        "billing": billing,
+        "clock": lambda: FIXED,
+    }
+    if payment is not _UNSET or payment_calls is not None:
+        def load_payment(settlement_id: str):
+            if payment_calls is not None:
+                payment_calls.append(settlement_id)
+            if isinstance(payment, BaseException):
+                raise payment
+            return None if payment is _UNSET else payment
+
+        kwargs["load_payment"] = load_payment
+    return RefundTrialService(**kwargs)
 
 
 def _request(*items, intent="退费试算", settlement_id="T100"):
@@ -228,7 +290,8 @@ async def test_execution_intent_does_not_load_lines_or_call_billing(monkeypatch)
         ),
     )
 
-    result = await _service(billing=billing, loads=loads).run(
+    payments: list[str] = []
+    result = await _service(billing=billing, loads=loads, payment_calls=payments).run(
         _request(("T100:1", "1"), intent="请办理退费")
     )
 
@@ -237,6 +300,7 @@ async def test_execution_intent_does_not_load_lines_or_call_billing(monkeypatch)
     assert result.estimated_patient_refund is None
     assert billing.calls == []
     assert loads == []
+    assert payments == []
 
 
 @pytest.mark.asyncio
@@ -260,3 +324,107 @@ async def test_fee_source_outage_has_no_refund_conclusion():
 
     assert error.value.status_code == 503
     assert error.value.error_code == "REFUND_TRIAL_SOURCE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_recorded_settlement_15_refunds_zero_to_the_patient():
+    result = await _service(
+        payload=settlement_15_fee_payload(),
+        payment=settlement_15_payment(),
+    ).run(_request(("15:1", "1"), settlement_id="15"))
+
+    assert result.status == "recorded"
+    assert result.estimated_patient_refund == "0.00"
+    assert result.selected_original_amount == "12.00"
+    assert result.estimated_patient_refund != result.selected_original_amount
+    assert result.personal_burden_before == "0.00"
+    assert result.personal_burden_after == "0.00"
+    assert result.personal_burden_change == "0.00"
+    assert result.fund_payment_change == "12.00"
+    assert result.executed_refund is False
+    assert "不是实退金额" in result.answer
+    assert any("住院支付分段" in source.title for source in result.sources)
+
+
+@pytest.mark.asyncio
+async def test_recorded_outer_amount_is_the_patient_share_not_the_line_total():
+    payload = {
+        "settlement_id": "T200",
+        "service_type": "普通住院",
+        "conclusion": "普通住院费用明细 1 条",
+        "items": [{
+            "line_no": "1",
+            "item_name": "三人间床位费",
+            "quantity": 1,
+            "unit_price": 100,
+            "total_amount": 100,
+            "insurance_inner_amount": 90,
+            "insurance_outer_amount": 10,
+        }],
+    }
+    payment = {
+        "found": True,
+        "total_amount": 100,
+        "inner_amount": 90,
+        "fund_amount": 90,
+        "personal_amount": 10,
+        "excerpt": "住院支付分段：费用总额 100，个人应付 10，医保基金支付 90",
+    }
+
+    result = await _service(payload=payload, payment=payment).run(
+        _request(("T200:1", "1"), settlement_id="T200")
+    )
+
+    assert result.status == "recorded"
+    assert result.estimated_patient_refund == "10.00"
+    assert result.selected_original_amount == "100.00"
+    assert result.personal_burden_before == "10.00"
+    assert result.personal_burden_after == "0.00"
+    assert result.personal_burden_change == "10.00"
+    assert result.fund_payment_change == "90.00"
+
+
+@pytest.mark.asyncio
+async def test_mismatched_payment_does_not_invent_patient_refund():
+    payment = {**settlement_15_payment(), "total_amount": 1}
+
+    result = await _service(
+        payload=settlement_15_fee_payload(),
+        payment=payment,
+    ).run(_request(("15:1", "1"), settlement_id="15"))
+
+    assert result.status == "unavailable"
+    assert result.estimated_patient_refund is None
+    assert result.fund_payment_change is None
+    assert result.selected_original_amount == "12.00"
+    assert any("对不上" in item for item in result.uncertainties)
+
+
+@pytest.mark.asyncio
+async def test_payment_outage_stays_unavailable_without_failing_the_request():
+    result = await _service(payment=ToolInvocationError("payment down")).run(
+        _request(("T100:1", "1"))
+    )
+
+    assert result.status == "unavailable"
+    assert result.estimated_patient_refund is None
+    assert result.selected_original_amount == "10.00"
+    assert any("暂时读不到" in item for item in result.uncertainties)
+
+
+@pytest.mark.asyncio
+async def test_verified_preview_does_not_read_recorded_payment():
+    billing = RecordingBilling(_success(_preview()))
+
+    def explode(_settlement_id: str):
+        raise AssertionError("院端预结算已核验时不应再读支付分段")
+
+    result = await RefundTrialService(
+        load_fee_detail=lambda _settlement_id: _payload(),
+        billing=billing,
+        clock=lambda: FIXED,
+        load_payment=explode,
+    ).run(_request(("T100:1", "1")))
+
+    assert result.status == "verified"
+    assert result.estimated_patient_refund == "8.00"

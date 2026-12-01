@@ -30,7 +30,7 @@ interface RefundTrialSource {
 }
 
 interface RefundTrialResult {
-  status: 'verified' | 'unavailable' | 'waiting_human_confirmation'
+  status: 'verified' | 'recorded' | 'unavailable' | 'waiting_human_confirmation'
   trial_time: string
   answer: string
   calculation_basis: string
@@ -279,9 +279,11 @@ export default function RefundTrialPanel({ settlementId }: { settlementId: strin
           <p className="font-medium text-slate-900">
             {result.status === 'verified'
               ? '已取得院端只读试算'
-              : result.status === 'waiting_human_confirmation'
-                ? '需人工确认，未发起退费'
-                : '无法可靠试算'}
+              : result.status === 'recorded'
+                ? '按已结算分摊试算'
+                : result.status === 'waiting_human_confirmation'
+                  ? '需人工确认，未发起退费'
+                  : '无法可靠试算'}
           </p>
           <p className="whitespace-pre-wrap text-slate-700">{result.answer}</p>
           <dl className="grid gap-2 sm:grid-cols-2">

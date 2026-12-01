@@ -1,7 +1,7 @@
 """部分费用项目退费试算。
 
-只读：从真实费用明细勾选项目和数量，再调用收费防腐层的预结算。
-没有可核验的院端试算时，不把明细金额相加当成患者实退金额。
+只读：从真实费用明细勾选项目和数量。院端预结算核验通过时用它的个人负担变化。
+没有预结算时，按该结算单已经入账的支付分段和费用明细分摊，不把明细金额相加当成患者实退。
 """
 
 from __future__ import annotations
@@ -22,13 +22,15 @@ from src.adapters.billing.models import PartialRefundItemRequest
 from src.adapters.ports.billing import BillingPort
 from src.security.risk_control.service import build_human_confirmation_response
 
-TrialStatus = Literal["verified", "unavailable", "waiting_human_confirmation"]
+TrialStatus = Literal["verified", "recorded", "unavailable", "waiting_human_confirmation"]
 
 UNAVAILABLE_ANSWER = "当前无法取得可核验的院端预结算结论，未生成退费金额估算。"
 NOT_PATIENT_REFUND = "所选项目原始金额是账单金额，不能当作预计退给患者的金额。"
-NO_LOCAL_ALLOCATION = (
-    "费用明细中的医保内金额、先行自付和自付金额不是部分退费后的支付分摊，"
-    "不用于推算患者实退金额。"
+RECORDED_SPLIT_NOTE = (
+    "没有可核验的院端预结算时，按该结算单已经入账的支付分段分摊："
+    "费用明细的医保外金额保持为已记录的个人负担，"
+    "医保内金额按整单已结算的基金支付与个人应付比例分摊。"
+    "这不是新的报销规则。支付分段与费用明细对不上时，不给出实退金额。"
 )
 NO_OFFICIAL_REFUNDABLE_QTY = (
     "费用明细没有院端确认的可退数量。勾选上限只是账单数量，不代表已经确认可退。"
@@ -142,6 +144,8 @@ class _Line:
         billed_quantity: Decimal | None,
         unit_price: Decimal | None,
         line_amount: Decimal | None,
+        inner_amount: Decimal | None,
+        outer_amount: Decimal | None,
         selectable: bool,
     ) -> None:
         self.fee_detail_id = fee_detail_id
@@ -149,6 +153,8 @@ class _Line:
         self.billed_quantity = billed_quantity
         self.unit_price = unit_price
         self.line_amount = line_amount
+        self.inner_amount = inner_amount
+        self.outer_amount = outer_amount
         self.selectable = selectable
 
 
@@ -213,7 +219,7 @@ def build_catalog(settlement_id: str, payload: dict[str, Any]) -> tuple[RefundTr
             "REFUND_TRIAL_SOURCE_INVALID",
             "费用明细响应无效，不能勾选退费项目。",
         )
-    uncertainties = [NO_OFFICIAL_REFUNDABLE_QTY, NOT_PATIENT_REFUND, NO_LOCAL_ALLOCATION]
+    uncertainties = [NO_OFFICIAL_REFUNDABLE_QTY, NOT_PATIENT_REFUND, RECORDED_SPLIT_NOTE]
     items: list[SelectableFeeItem] = []
     lines: dict[str, _Line] = {}
     used: set[str] = set()
@@ -252,6 +258,8 @@ def build_catalog(settlement_id: str, payload: dict[str, Any]) -> tuple[RefundTr
             billed_quantity=quantity if selectable else None,
             unit_price=unit_price,
             line_amount=line_amount,
+            inner_amount=_decimal(row.get("insurance_inner_amount")),
+            outer_amount=_decimal(row.get("insurance_outer_amount")),
             selectable=selectable,
         )
     if not items:
@@ -273,10 +281,14 @@ class RefundTrialService:
         load_fee_detail: Callable[[str], dict[str, Any]] | None = None,
         billing: BillingPort | None = None,
         clock: Callable[[], datetime] | None = None,
+        load_payment: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._load_fee_detail = load_fee_detail or _default_load_fee_detail
         self._billing = billing or InMemoryBillingAdapter()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        # 默认不读支付分段，单测不会连库。生产入口才注入 get_recorded_payment。
+        self._load_payment = load_payment
+        self._payment_gap = "未读取到可核对的住院支付分段，不能按已结算结果分摊。"
 
     def list_items(self, settlement_id: str) -> RefundTrialCatalog:
         settlement_id = settlement_id.strip()
@@ -313,7 +325,7 @@ class RefundTrialService:
         if outcome.state == "waiting_human_confirmation" and outcome.confirmation is not None:
             actions = [(action, "pre_refund_explicit") for action in outcome.confirmation.blocked_actions]
             return self._waiting(settlement_id, actions or blocked)
-        return self._from_preview(settlement_id, catalog, selected, outcome)
+        return self._from_preview(settlement_id, catalog, lines, selected, outcome)
 
     def _load(self, settlement_id: str) -> dict[str, Any]:
         from src.runtime.tool_registry.service import ToolInvocationError
@@ -401,11 +413,12 @@ class RefundTrialService:
         self,
         settlement_id: str,
         catalog: RefundTrialCatalog,
+        lines: dict[str, _Line],
         selected: list[tuple[_Line, Decimal]],
         outcome: Any,
     ) -> RefundTrialResult:
         selected_items, original_total, original_gaps = _selected_amounts(selected)
-        uncertainties = [NOT_PATIENT_REFUND, NO_LOCAL_ALLOCATION, NO_OFFICIAL_REFUNDABLE_QTY, READ_ONLY_NOTE]
+        uncertainties = [NOT_PATIENT_REFUND, NO_OFFICIAL_REFUNDABLE_QTY, READ_ONLY_NOTE]
         uncertainties.extend(original_gaps)
         sources = list(catalog.sources)
         preview = outcome.preview
@@ -420,10 +433,23 @@ class RefundTrialService:
             and preview.after is not None
         )
         if not verified:
+            recorded = self._recorded_result(
+                settlement_id,
+                selected,
+                lines,
+                selected_items,
+                original_total,
+                list(uncertainties),
+                list(sources),
+                outcome,
+            )
+            if recorded is not None:
+                return recorded
             if outcome.message:
                 uncertainties.append(str(outcome.message))
             else:
                 uncertainties.append(NO_PREVIEW_NOTE)
+            uncertainties.append(self._payment_gap)
             if skill is not None:
                 uncertainties.extend(skill.warnings)
                 for citation in skill.source_citations:
@@ -433,7 +459,10 @@ class RefundTrialService:
                 status="unavailable",
                 settlement_id=settlement_id,
                 answer=answer,
-                calculation_basis="没有可核验的院端预结算，未计算个人总负担变化和医保基金支付变化。",
+                calculation_basis=(
+                    "没有可核验的院端预结算，未计算个人总负担变化和医保基金支付变化。"
+                    + self._payment_gap
+                ),
                 selected_original_amount=original_total,
                 selected_items=selected_items,
                 sources=sources,
@@ -474,6 +503,61 @@ class RefundTrialService:
             sources=sources,
             uncertainties=_unique(uncertainties),
             halt_reason=str(outcome.halt_reason or "official_pre_settlement_verified"),
+        )
+
+    def _recorded_result(
+        self,
+        settlement_id: str,
+        selected: list[tuple[_Line, Decimal]],
+        lines: dict[str, _Line],
+        selected_items: list[RefundTrialSelectedItem],
+        original_total: str | None,
+        uncertainties: list[str],
+        sources: list[RefundTrialSource],
+        outcome: Any,
+    ) -> RefundTrialResult | None:
+        payment, gap = _read_payment(self._load_payment, settlement_id)
+        self._payment_gap = gap
+        if payment is None:
+            return None
+        share, gap = allocate_recorded_refund(lines, selected, payment, original_total)
+        self._payment_gap = gap
+        if share is None:
+            return None
+        patient = share["patient"]
+        fund = share["fund"]
+        personal_before = share["personal_before"]
+        personal_after = _money_value(personal_before - patient)
+        uncertainties.extend([RECORDED_SPLIT_NOTE, "本次金额来自已入账的支付分段和费用明细，不是院端重新预结算。"])
+        if outcome.message:
+            uncertainties.append(str(outcome.message))
+        sources.append(RefundTrialSource(title="住院支付分段", excerpt=share["excerpt"][:200]))
+        answer = (
+            f"按已结算支付分段试算：预计退给患者 {_money(patient)} 元，"
+            f"医保基金支付减少 {_money(fund)} 元。"
+            "所选项目原始金额不是实退金额。"
+        )
+        return self._result(
+            status="recorded",
+            settlement_id=settlement_id,
+            answer=answer,
+            calculation_basis=(
+                "个人总负担退费前取住院支付分段的个人应付。"
+                "预计退给患者的金额 = 所选明细的医保外金额"
+                " + 所选明细的医保内金额 ×（个人应付 − 全部明细医保外金额）÷ 全部明细医保内金额。"
+                "医保基金支付变化 = 所选明细的医保内金额 × 已结算基金支付 ÷ 全部明细医保内金额。"
+                "医保外金额不按基金比例再拆。没有医保内金额时，实退只取医保外金额。"
+            ),
+            estimated_patient_refund=_money(patient),
+            selected_original_amount=original_total,
+            personal_burden_before=_money(personal_before),
+            personal_burden_after=_money(personal_after),
+            personal_burden_change=_money(patient),
+            fund_payment_change=_money(fund),
+            selected_items=selected_items,
+            sources=sources,
+            uncertainties=_unique(uncertainties),
+            halt_reason="recorded_settlement_allocation",
         )
 
     def _result(self, **kwargs: Any) -> RefundTrialResult:
@@ -521,5 +605,134 @@ def _unique(values: list[str]) -> list[str]:
     return result
 
 
+def _money_value(value: Decimal) -> Decimal:
+    return value.quantize(_MONEY, rounding=ROUND_HALF_UP)
+
+
+def _read_payment(
+    load_payment: Callable[[str], dict[str, Any] | None] | None,
+    settlement_id: str,
+) -> tuple[dict[str, Any] | None, str]:
+    if load_payment is None:
+        return None, "未读取到可核对的住院支付分段，不能按已结算结果分摊。"
+    from src.runtime.tool_registry.service import ToolInvocationError
+
+    try:
+        payment = load_payment(settlement_id)
+    except ToolInvocationError:
+        return None, "结算支付分段暂时读不到。"
+    if not isinstance(payment, dict) or payment.get("found") is False:
+        return None, "未找到住院支付分段。"
+    return payment, ""
+
+
+def allocate_recorded_refund(
+    lines: dict[str, _Line],
+    selected: list[tuple[_Line, Decimal]],
+    payment: dict[str, Any],
+    original_total: str | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """用已入账的基金/个人份额分摊所选明细。对不上时不编造实退金额。"""
+    bill_total = _decimal(payment.get("total_amount"))
+    bill_fund = _decimal(payment.get("fund_amount"))
+    bill_personal = _decimal(payment.get("personal_amount"))
+    if bill_total is None or bill_fund is None or bill_personal is None:
+        return None, "结算支付分段金额不完整，不能按已结算结果分摊。"
+    summed = _sum_fee_components(lines)
+    if isinstance(summed, str):
+        return None, summed
+    fee_total, fee_inner, fee_outer = summed
+    mismatch = "结算支付分段与费用明细对不上"
+    if not _same_money(bill_fund + bill_personal, bill_total):
+        return None, f"{mismatch}：基金支付加个人应付不等于费用总额。"
+    if not _same_money(fee_total, bill_total):
+        return None, f"{mismatch}：费用明细合计不等于支付分段费用总额。"
+    if not _same_money(fee_inner + fee_outer, fee_total):
+        return None, f"{mismatch}：医保内金额加医保外金额不等于费用明细合计。"
+    bill_inner = _decimal(payment.get("inner_amount"))
+    if bill_inner is not None and not _same_money(bill_inner, fee_inner):
+        return None, f"{mismatch}：支付分段的医保内金额不等于费用明细医保内合计。"
+    personal_on_inner = bill_personal - fee_outer
+    if _money_value(personal_on_inner) < 0:
+        return None, f"{mismatch}：医保外金额已经超过个人应付。"
+    if _money_value(fee_inner) == 0:
+        if not _same_money(bill_fund, Decimal("0")) or not _same_money(bill_personal, fee_outer):
+            return None, f"{mismatch}：医保内金额为 0 时，基金支付应为 0，个人应付应等于医保外金额。"
+    elif not _same_money(personal_on_inner + bill_fund, fee_inner):
+        return None, f"{mismatch}：个人应付中的医保内部分加基金支付不等于医保内金额。"
+
+    selected_inner = Decimal("0")
+    selected_outer = Decimal("0")
+    for line, quantity in selected:
+        if (
+            line.inner_amount is None
+            or line.outer_amount is None
+            or line.billed_quantity is None
+            or line.billed_quantity <= 0
+        ):
+            return None, f"{line.item_name}缺少可分摊的医保内或医保外金额。"
+        selected_inner += _share_of(line.inner_amount, line.billed_quantity, quantity)
+        selected_outer += _share_of(line.outer_amount, line.billed_quantity, quantity)
+    if _money_value(fee_inner) == 0:
+        patient_raw = selected_outer
+        fund_raw = Decimal("0")
+    else:
+        patient_raw = selected_outer + selected_inner * personal_on_inner / fee_inner
+        fund_raw = selected_inner * bill_fund / fee_inner
+    patient = _money_value(patient_raw)
+    fund = _money_value(fund_raw)
+    if patient < 0 or fund < 0:
+        return None, "按已结算分摊得到负数，未给出实退金额。"
+    personal_before = _money_value(bill_personal)
+    if patient > personal_before:
+        return None, "按已结算分摊得到的个人退费超过该单个人应付，未给出实退金额。"
+    if original_total is not None:
+        original = Decimal(original_total)
+        gap = original - (patient + fund)
+        # 分位四舍五入的尾差并入基金变化，避免把尾差算进患者实退。超过 2 分则不给实退。
+        if gap != 0:
+            if abs(gap) <= Decimal("0.02"):
+                fund = _money_value(fund + gap)
+            else:
+                return None, f"{mismatch}：个人与基金变化加总对不上所选项目原始金额。"
+        if fund < 0:
+            return None, "按已结算分摊得到负数，未给出实退金额。"
+    excerpt = str(payment.get("excerpt") or "住院支付分段")
+    return {
+        "patient": patient,
+        "fund": fund,
+        "personal_before": personal_before,
+        "excerpt": excerpt,
+    }, ""
+
+
+def _sum_fee_components(lines: dict[str, _Line]) -> tuple[Decimal, Decimal, Decimal] | str:
+    total = Decimal("0")
+    inner = Decimal("0")
+    outer = Decimal("0")
+    if not lines:
+        return "该结算单没有费用明细，不能按已结算结果分摊。"
+    for line in lines.values():
+        if line.line_amount is None or line.inner_amount is None or line.outer_amount is None:
+            return "费用明细缺少金额、医保内金额或医保外金额，不能按已结算结果分摊。"
+        total += line.line_amount
+        inner += line.inner_amount
+        outer += line.outer_amount
+    return total, inner, outer
+
+
+def _share_of(amount: Decimal, billed: Decimal, quantity: Decimal) -> Decimal:
+    """整行退用已入账金额；部分数量按数量占比取同一笔已入账金额。"""
+    if _qty(quantity) == _qty(billed):
+        return amount
+    return amount * quantity / billed
+
+
+def _same_money(left: Decimal, right: Decimal) -> bool:
+    return _money_value(left) == _money_value(right)
+
+
 def get_refund_trial_service() -> RefundTrialService:
-    return RefundTrialService()
+    from src.runtime.policy_qa.settlement_record_lookup import get_recorded_payment
+
+    return RefundTrialService(load_payment=get_recorded_payment)

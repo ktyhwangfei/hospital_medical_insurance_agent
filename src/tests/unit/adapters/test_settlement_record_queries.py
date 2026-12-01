@@ -184,6 +184,39 @@ def test_query_fee_detail_projects_safe_fields() -> None:
     assert item["line_no"] == "1"
 
 
+def test_query_recorded_payment_reads_settled_fund_and_personal() -> None:
+    conn = _FakeConn(
+        ["payment_rows", "pay_total", "pay_inner", "pay_fund", "pay_large_fund", "pay_personal"],
+        [(1, 7504.0, 7504.0, 7504.0, 0.0, 0.0)],
+    )
+
+    result = queries.query_recorded_payment(conn, "15")
+
+    assert result.status == AdapterCallStatus.SUCCESS
+    assert result.data["found"] is True
+    assert result.data["total_amount"] == 7504.0
+    assert result.data["fund_amount"] == 7504.0
+    assert result.data["personal_amount"] == 0.0
+    sql, params = conn._cursor.executed[0]
+    assert "[dbo].[yb_zyfdxx]" in sql
+    assert "[bdfyzje]" in sql
+    assert "[bdgryf]" in sql
+    assert "[bdtczfje]" in sql
+    assert params == ["15"]
+
+
+def test_query_recorded_payment_missing_segment() -> None:
+    conn = _FakeConn(
+        ["payment_rows", "pay_total", "pay_inner", "pay_fund", "pay_large_fund", "pay_personal"],
+        [(0, None, None, None, None, None)],
+    )
+
+    result = queries.query_recorded_payment(conn, "99")
+
+    assert result.status == AdapterCallStatus.SUCCESS
+    assert result.data["found"] is False
+
+
 def test_resolve_settlements_by_person_multiple_candidates_never_auto_selects() -> None:
     class _RoutingCursor:
         """仅门诊侧（o_Trade）命中两笔，住院侧（yb_brdjxx）无登记。"""

@@ -20,6 +20,8 @@ from src.tests.unit.runtime.policy_qa.test_refund_trial import (
     _service,
     _success,
     _preview,
+    settlement_15_fee_payload,
+    settlement_15_payment,
 )
 
 API = "/api/v1/medical-insurance-ai-agent/policy-qa"
@@ -134,3 +136,38 @@ def test_execution_intent_is_blocked(client: TestClient, billing: RecordingBilli
     assert body["estimated_patient_refund"] is None
     assert body["executed_refund"] is False
     assert billing.calls == []
+
+
+def test_recorded_allocation_when_preview_is_not_configured():
+    billing = RecordingBilling()
+    billing._result = failed_result(
+        context=AdapterCallContext(),
+        source_system="billing",
+        capability="preview_partial_refund",
+        error_type=PreSettlementErrorType.NOT_CONFIGURED.value,
+        message="院端门诊部分退费预结算接口未配置",
+    )
+    app = create_app()
+    app.dependency_overrides[get_refund_trial_service] = lambda: _service(
+        payload=settlement_15_fee_payload(),
+        billing=billing,
+        payment=settlement_15_payment(),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            f"{API}/refund-trial",
+            json=_request(("15:1", "1"), settlement_id="15").model_dump(mode="json"),
+        )
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "recorded"
+    assert body["estimated_patient_refund"] == "0.00"
+    assert body["selected_original_amount"] == "12.00"
+    assert body["personal_burden_before"] == "0.00"
+    assert body["personal_burden_after"] == "0.00"
+    assert body["personal_burden_change"] == "0.00"
+    assert body["fund_payment_change"] == "12.00"
+    assert body["executed_refund"] is False
+    assert len(billing.calls) == 1

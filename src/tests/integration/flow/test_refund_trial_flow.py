@@ -19,6 +19,8 @@ from src.tests.unit.runtime.policy_qa.test_refund_trial import (
     _request,
     _service,
     _success,
+    settlement_15_fee_payload,
+    settlement_15_payment,
 )
 
 API = "/api/v1/medical-insurance-ai-agent/policy-qa/refund-trial"
@@ -108,3 +110,32 @@ def test_cashier_selects_real_lines_and_only_reads_a_preview(client, billing, mo
     assert blocked.json()["status"] == "waiting_human_confirmation"
     assert blocked.json()["executed_refund"] is False
     assert len(billing.calls) == 2
+
+
+def test_cashier_sees_recorded_split_when_hospital_preview_is_missing():
+    billing = RecordingBilling()
+    billing._result = _not_configured()
+    app = create_app()
+    app.dependency_overrides[get_refund_trial_service] = lambda: _service(
+        payload=settlement_15_fee_payload(),
+        billing=billing,
+        payment=settlement_15_payment(),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            API,
+            json=_request(("15:1", "1"), settlement_id="15").model_dump(mode="json"),
+        )
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "recorded"
+    assert body["estimated_patient_refund"] == "0.00"
+    assert body["selected_original_amount"] == "12.00"
+    assert body["personal_burden_change"] == "0.00"
+    assert body["fund_payment_change"] == "12.00"
+    assert body["executed_refund"] is False
+    assert body["sources"]
+    assert body["trial_time"]
+    assert len(billing.calls) == 1
